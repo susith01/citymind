@@ -1,0 +1,6 @@
+{
+  "name": "CityMind — Smart City Intelligence",
+  "description": "Smart city monitoring dashboard with threshold alerts, CSV bulk import, and linear-regression trend predictions for traffic, air pollution, water, energy, and waste.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
