@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  Area,
   CartesianGrid,
   ComposedChart,
   Legend,
@@ -15,12 +16,15 @@ import { AlertCircle, RotateCcw } from 'lucide-react';
 import {
   CATEGORIES,
   CATEGORY_ORDER,
-  computeCategoryRegression,
   formatNumber,
   formatTimestamp,
   type CategoryKey,
   type CityReading,
 } from '../types/citymind';
+import {
+  computeAdvancedForecast,
+  computeCrossCategoryCorrelations,
+} from '../lib/analytics';
 
 interface PredictionsViewProps {
   readings: CityReading[];
@@ -35,8 +39,10 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<
     'All' | CategoryKey
   >('All');
+  const [horizonSteps, setHorizonSteps] = useState<1 | 3 | 5>(3);
+  const [showEma, setShowEma] = useState<boolean>(true);
+  const [showConfidenceBand, setShowConfidenceBand] = useState<boolean>(true);
 
-  // Unique areas sorted alphabetically with counts
   const areaOptions = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const r of readings) {
@@ -45,13 +51,11 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
     return Object.entries(counts).sort(([a], [b]) => a.localeCompare(b));
   }, [readings]);
 
-  // Readings sorted by ID descending for the Reading ID selector
   const sortedReadingsById = useMemo(
     () => [...readings].sort((a, b) => b.id - a.id),
     [readings]
   );
 
-  // Resolve active area when in 'area' mode
   const effectiveArea = useMemo(() => {
     if (selectionMode !== 'area') return '';
     if (selectedArea && areaOptions.some(([name]) => name === selectedArea)) {
@@ -60,7 +64,6 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
     return areaOptions[0]?.[0] || '';
   }, [selectionMode, selectedArea, areaOptions]);
 
-  // Resolve selected reading when in 'id' mode
   const selectedReading = useMemo(() => {
     if (selectionMode !== 'id' || sortedReadingsById.length === 0) return null;
     const cleaned = selectedIdInput.replace(/^#/, '').trim();
@@ -72,7 +75,6 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
     return sortedReadingsById.find((r) => r.id === parsedId) || null;
   }, [selectionMode, selectedIdInput, sortedReadingsById]);
 
-  // Readings scoped by the user's Area or Reading ID selection
   const scopedReadings = useMemo(() => {
     if (selectionMode === 'area' && effectiveArea) {
       return readings.filter((r) => r.area === effectiveArea);
@@ -87,7 +89,6 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
     return readings;
   }, [readings, selectionMode, effectiveArea, selectedReading]);
 
-  // Category-wide fallback when a selected Reading ID's specific area has < 3 readings
   const idCategoryFallback = useMemo(() => {
     if (selectionMode !== 'id' || !selectedReading) return null;
     const areaSameCat = readings.filter(
@@ -101,11 +102,14 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
     );
     return {
       areaCount: areaSameCat.length,
-      regression: computeCategoryRegression(allSameCat),
+      forecast: computeAdvancedForecast(
+        allSameCat,
+        CATEGORIES[selectedReading.category].highLimit,
+        horizonSteps
+      ),
     };
-  }, [readings, selectionMode, selectedReading]);
+  }, [readings, selectionMode, selectedReading, horizonSteps]);
 
-  // Categories to display
   const visibleCategories = useMemo(() => {
     if (selectionMode === 'id' && selectedReading) {
       return [selectedReading.category];
@@ -116,29 +120,42 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
     return CATEGORY_ORDER;
   }, [selectionMode, selectedReading, selectedCategoryFilter]);
 
-  const categoryPredictions = useMemo(() => {
+  const categoryForecasts = useMemo(() => {
     return visibleCategories.map((category) => {
+      const meta = CATEGORIES[category];
       const rows = scopedReadings.filter((r) => r.category === category);
-      const regression = computeCategoryRegression(rows);
+      const forecast = computeAdvancedForecast(
+        rows,
+        meta.highLimit,
+        horizonSteps
+      );
       return {
         category,
-        meta: CATEGORIES[category],
+        meta,
         count: rows.length,
-        regression,
+        forecast,
       };
     });
-  }, [visibleCategories, scopedReadings]);
+  }, [visibleCategories, scopedReadings, horizonSteps]);
 
-  const readyCharts = categoryPredictions.filter((p) => p.regression !== null);
+  const readyCharts = categoryForecasts.filter((p) => p.forecast !== null);
+
+  const correlations = useMemo(
+    () => computeCrossCategoryCorrelations(readings),
+    [readings]
+  );
 
   const hasCustomSelection =
-    selectionMode !== 'all' || selectedCategoryFilter !== 'All';
+    selectionMode !== 'all' ||
+    selectedCategoryFilter !== 'All' ||
+    horizonSteps !== 3;
 
   const handleReset = () => {
     setSelectionMode('all');
     setSelectedArea('');
     setSelectedIdInput('');
     setSelectedCategoryFilter('All');
+    setHorizonSteps(3);
   };
 
   return (
@@ -147,27 +164,29 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
       <div className="bg-amber-50/70 border border-amber-200 rounded-lg px-5 py-4 flex items-start gap-3">
         <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
         <div className="text-sm text-amber-950 space-y-0.5">
-          <p className="font-medium">Academic demonstration only</p>
+          <p className="font-medium">
+            Academic statistical modeling & forecasting
+          </p>
           <p className="text-xs text-amber-900/90 leading-relaxed">
-            Estimates use simple Ordinary Least Squares (OLS) linear regression
-            across recorded sequence order (matching{' '}
-            <span className="font-mono">make_prediction</span> in{' '}
-            <span className="font-mono">citymind_logic.py</span>). These are not
-            validated forecasts and must not be used for real city operations.
+            Forecasts use Ordinary Least Squares (OLS) regression, 95% Student-t
+            prediction intervals, Exponential Moving Average (&alpha; = 0.4),
+            Z-score outlier detection, and Pearson correlation across shared
+            areas. Estimates are for academic demonstration and should not guide
+            live municipal operations.
           </p>
         </div>
       </div>
 
-      {/* Area / Reading ID Selector Bar */}
+      {/* Area / Reading ID & Model Controls */}
       <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-sm font-semibold text-slate-900">
-              Prediction scope
+              Forecast scope & model parameters
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Run linear regression across all city readings, focus on a specific
-              area, or inspect predictions anchored to a reading ID.
+              Analyze city-wide trends, focus on an area, or anchor to a
+              specific reading ID with multi-step prediction intervals.
             </p>
           </div>
 
@@ -203,7 +222,7 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end pt-3 border-t border-slate-100">
           {selectionMode === 'area' && (
-            <div className="md:col-span-5">
+            <div className="md:col-span-4">
               <label
                 htmlFor="prediction-area-select"
                 className="block text-xs font-medium text-slate-600 mb-1.5"
@@ -232,7 +251,7 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
 
           {selectionMode === 'id' && (
             <>
-              <div className="md:col-span-6">
+              <div className="md:col-span-5">
                 <label
                   htmlFor="prediction-id-select"
                   className="block text-xs font-medium text-slate-600 mb-1.5"
@@ -251,19 +270,20 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
                   ) : (
                     sortedReadingsById.map((row) => (
                       <option key={row.id} value={String(row.id)}>
-                        #{row.id} — {row.area} · {CATEGORIES[row.category].shortLabel} (
+                        #{row.id} — {row.area} ·{' '}
+                        {CATEGORIES[row.category].shortLabel} (
                         {formatNumber(row.value)} {row.unit})
                       </option>
                     ))
                   )}
                 </select>
               </div>
-              <div className="md:col-span-3">
+              <div className="md:col-span-2">
                 <label
                   htmlFor="prediction-id-input"
                   className="block text-xs font-medium text-slate-600 mb-1.5"
                 >
-                  Or enter ID number
+                  Or type ID
                 </label>
                 <input
                   id="prediction-id-input"
@@ -282,7 +302,7 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
           )}
 
           {selectionMode !== 'id' && (
-            <div className="md:col-span-4">
+            <div className="md:col-span-3">
               <label
                 htmlFor="prediction-category-filter"
                 className="block text-xs font-medium text-slate-600 mb-1.5"
@@ -309,18 +329,67 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
             </div>
           )}
 
-          <div className="md:col-span-3 flex items-center justify-start md:justify-end">
+          <div className="md:col-span-3">
+            <span className="block text-xs font-medium text-slate-600 mb-1.5">
+              Forecast horizon
+            </span>
+            <div
+              className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg h-10"
+              role="tablist"
+              aria-label="Forecast horizon steps"
+            >
+              {([1, 3, 5] as const).map((step) => (
+                <button
+                  key={step}
+                  type="button"
+                  role="tab"
+                  aria-selected={horizonSteps === step}
+                  onClick={() => setHorizonSteps(step)}
+                  className={`flex-1 py-1 text-xs font-mono font-medium rounded-md transition-colors whitespace-nowrap ${
+                    horizonSteps === step
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  +{step} step{step === 1 ? '' : 's'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="md:col-span-2 flex flex-wrap items-center gap-3 md:justify-end h-10">
             {hasCustomSelection && (
               <button
                 type="button"
                 onClick={handleReset}
-                className="inline-flex items-center gap-1.5 h-10 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 h-10 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                Reset scope
+                Reset
               </button>
             )}
           </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-5 pt-2 border-t border-slate-100 text-xs text-slate-700">
+          <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={showEma}
+              onChange={(e) => setShowEma(e.target.checked)}
+              className="rounded border-slate-300 text-[#0F4C81] focus:ring-[#0F4C81]"
+            />
+            <span>Show EMA smoothing (&alpha; = 0.4)</span>
+          </label>
+          <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={showConfidenceBand}
+              onChange={(e) => setShowConfidenceBand(e.target.checked)}
+              className="rounded border-slate-300 text-[#0F4C81] focus:ring-[#0F4C81]"
+            />
+            <span>Show 95% prediction interval band</span>
+          </label>
         </div>
 
         {/* Selected Reading ID Context Summary */}
@@ -345,14 +414,6 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
                 <span className="font-mono tabular-nums text-slate-500">
                   {formatTimestamp(selectedReading.recorded_at)}
                 </span>
-                {selectedReading.notes && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-slate-500">
-                      {selectedReading.notes}
-                    </span>
-                  </>
-                )}
               </div>
             ) : (
               <p className="text-red-700">
@@ -371,10 +432,10 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
             className="text-lg font-semibold text-slate-900"
           >
             {selectionMode === 'area' && effectiveArea
-              ? `Estimated next values — ${effectiveArea}`
+              ? `Next-step forecasts — ${effectiveArea}`
               : selectionMode === 'id' && selectedReading
-              ? `Estimated next value — ${selectedReading.area} (from Reading #${selectedReading.id})`
-              : 'Estimated next values'}
+              ? `Forecast — ${selectedReading.area} (from Reading #${selectedReading.id})`
+              : 'Next-step forecasts'}
           </h2>
           <p className="text-xs text-slate-500 font-mono tabular-nums">
             {scopedReadings.length} reading{scopedReadings.length === 1 ? '' : 's'}{' '}
@@ -384,14 +445,14 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
 
         <div
           className={`grid grid-cols-1 sm:grid-cols-2 gap-4 ${
-            categoryPredictions.length === 1
+            categoryForecasts.length === 1
               ? 'xl:grid-cols-2'
               : 'xl:grid-cols-5'
           }`}
         >
-          {categoryPredictions.map(({ category, meta, count, regression }) => {
+          {categoryForecasts.map(({ category, meta, count, forecast }) => {
             const exceedsLimit =
-              regression !== null && regression.predictedNext > meta.highLimit;
+              forecast !== null && forecast.predictedNext > meta.highLimit;
 
             return (
               <div
@@ -402,13 +463,17 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
                   <p className="text-xs font-medium text-slate-500">
                     {meta.label}
                   </p>
-                  {regression ? (
+                  {forecast ? (
                     <div className="mt-3">
                       <p className="font-mono text-2xl font-semibold text-slate-900 tabular-nums">
-                        {formatNumber(regression.predictedNext)}
+                        {formatNumber(forecast.predictedNext)}
                       </p>
                       <p className="text-xs font-mono text-slate-500">
                         {meta.unit}
+                      </p>
+                      <p className="mt-1.5 text-[11px] font-mono text-slate-500 tabular-nums">
+                        95% PI: [{formatNumber(forecast.horizonPredictions[0].lower)},{' '}
+                        {formatNumber(forecast.horizonPredictions[0].upper)}]
                       </p>
                     </div>
                   ) : (
@@ -419,25 +484,25 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
                 </div>
 
                 <div className="mt-4 pt-3 border-t border-slate-100 text-xs space-y-1">
-                  {regression ? (
+                  {forecast ? (
                     <>
                       <p className="font-mono tabular-nums text-slate-700">
                         Slope:{' '}
                         <span
                           className={
-                            regression.slope > 0
+                            forecast.slope > 0
                               ? 'text-amber-700 font-medium'
-                              : regression.slope < 0
+                              : forecast.slope < 0
                               ? 'text-emerald-700 font-medium'
                               : 'text-slate-600'
                           }
                         >
-                          {regression.slope > 0 ? '+' : ''}
-                          {formatNumber(regression.slope)}
+                          {forecast.slope > 0 ? '+' : ''}
+                          {formatNumber(forecast.slope)}
                         </span>{' '}
                         / step
                       </p>
-                      <p className="text-slate-500">
+                      <p className="text-slate-500 font-mono tabular-nums">
                         <span
                           className={
                             exceedsLimit
@@ -448,10 +513,15 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
                           {exceedsLimit ? 'Projected high' : 'Within limit'}
                         </span>
                         <span aria-hidden="true"> · </span>
-                        <span className="font-mono tabular-nums">
-                          n={regression.sampleCount}
-                        </span>
+                        <span>R² {forecast.rSquared}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span>n={forecast.sampleCount}</span>
                       </p>
+                      {forecast.stepsToLimit !== null && (
+                        <p className="text-[11px] font-mono text-amber-700 tabular-nums">
+                          Limit ETA: ~{forecast.stepsToLimit} steps
+                        </p>
+                      )}
                     </>
                   ) : (
                     <p className="text-slate-400 font-mono tabular-nums">
@@ -468,11 +538,10 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
             );
           })}
 
-          {/* Category-wide reference card when selected Reading ID's area has < 3 readings */}
           {selectionMode === 'id' &&
             selectedReading &&
             idCategoryFallback &&
-            idCategoryFallback.regression && (
+            idCategoryFallback.forecast && (
               <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-col justify-between">
                 <div>
                   <p className="text-xs font-medium text-slate-500">
@@ -481,7 +550,7 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
                   </p>
                   <div className="mt-3">
                     <p className="font-mono text-2xl font-semibold text-slate-900 tabular-nums">
-                      {formatNumber(idCategoryFallback.regression.predictedNext)}
+                      {formatNumber(idCategoryFallback.forecast.predictedNext)}
                     </p>
                     <p className="text-xs font-mono text-slate-500">
                       {CATEGORIES[selectedReading.category].unit}
@@ -491,12 +560,13 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
                 <div className="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-500 space-y-1">
                   <p>
                     {selectedReading.area} has {idCategoryFallback.areaCount} / 3
-                    readings; showing city-wide category estimate instead.
+                    readings; showing city-wide category forecast instead.
                   </p>
                   <p className="font-mono tabular-nums">
-                    Slope: {idCategoryFallback.regression.slope > 0 ? '+' : ''}
-                    {formatNumber(idCategoryFallback.regression.slope)} / step ·
-                    n={idCategoryFallback.regression.sampleCount}
+                    Slope: {idCategoryFallback.forecast.slope > 0 ? '+' : ''}
+                    {formatNumber(idCategoryFallback.forecast.slope)} / step ·
+                    R² {idCategoryFallback.forecast.rSquared} · n=
+                    {idCategoryFallback.forecast.sampleCount}
                   </p>
                 </div>
               </div>
@@ -504,32 +574,32 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
         </div>
       </section>
 
-      {/* OLS Regression visual plots */}
+      {/* OLS Regression & Confidence Band Visual Plots */}
       <section aria-labelledby="regression-plots-heading" className="space-y-4">
         <div>
           <h2
             id="regression-plots-heading"
             className="text-lg font-semibold text-slate-900"
           >
-            Linear regression fits
+            Regression models & forecast intervals
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Recorded chronological observations (labeled by reading ID) plotted
-            alongside the fitted OLS trend line and next-step estimate
+            Chronological readings plotted with OLS trend line, optional EMA
+            smoothing, and +{horizonSteps}-step 95% prediction interval band
           </p>
         </div>
 
         {readyCharts.length === 0 ? (
           <div className="bg-white border border-slate-200 rounded-lg p-10 text-center text-sm text-slate-500 space-y-2">
             <p className="font-medium text-slate-900">
-              At least 3 readings are needed to plot a regression trend
+              At least 3 readings are needed to run regression diagnostics
             </p>
             <p className="text-xs text-slate-500">
               {selectionMode === 'area' && effectiveArea
-                ? `${effectiveArea} currently has fewer than 3 readings in the selected category. Add more readings for this area or switch back to All areas.`
+                ? `${effectiveArea} currently has fewer than 3 readings in the selected category. Add more readings or switch to All areas.`
                 : selectionMode === 'id' && selectedReading
-                ? `${selectedReading.area} has fewer than 3 ${CATEGORIES[selectedReading.category].shortLabel.toLowerCase()} readings. Add more readings for this area or switch scope to All areas.`
-                : 'Add at least 3 readings in any category to visualize its linear regression trend and projected next value.'}
+                ? `${selectedReading.area} has fewer than 3 ${CATEGORIES[selectedReading.category].shortLabel.toLowerCase()} readings. Add more readings or switch scope to All areas.`
+                : 'Add at least 3 readings in any category to visualize regression fits and prediction intervals.'}
             </p>
           </div>
         ) : (
@@ -538,14 +608,14 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
               readyCharts.length === 1 ? '' : 'xl:grid-cols-2'
             }`}
           >
-            {readyCharts.map(({ category, meta, regression }) => {
-              if (!regression) return null;
+            {readyCharts.map(({ category, meta, forecast }) => {
+              if (!forecast) return null;
               return (
                 <div
                   key={category}
-                  className="bg-white border border-slate-200 rounded-lg p-5"
+                  className="bg-white border border-slate-200 rounded-lg p-5 space-y-4"
                 >
-                  <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <div>
                       <h3 className="text-sm font-semibold text-slate-900">
                         {meta.label}
@@ -556,12 +626,17 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
                           : ''}
                       </h3>
                       <p className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
-                        y = {regression.slope}x + {regression.intercept} · R² ={' '}
-                        {regression.rSquared}
+                        y = {forecast.slope}x + {forecast.intercept} · R² ={' '}
+                        {forecast.rSquared} · RMSE = {formatNumber(forecast.rmse)}
                       </p>
                     </div>
                     <p className="text-xs font-mono font-medium text-[#0F4C81] tabular-nums">
-                      Next est: {formatNumber(regression.predictedNext)}{' '}
+                      +{horizonSteps} est:{' '}
+                      {formatNumber(
+                        forecast.horizonPredictions[
+                          forecast.horizonPredictions.length - 1
+                        ].value
+                      )}{' '}
                       {meta.unit}
                     </p>
                   </div>
@@ -569,7 +644,7 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
                   <div className="h-[260px] w-full">
                     <ResponsiveContainer width="100%" height="100%">
                       <ComposedChart
-                        data={regression.points}
+                        data={forecast.points}
                         margin={{ top: 10, right: 16, left: 4, bottom: 8 }}
                       >
                         <CartesianGrid
@@ -606,15 +681,28 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
                           }}
                           labelFormatter={(label, payload) => {
                             const point = payload?.[0]?.payload as
-                              | { area?: string; recordedAt?: string }
+                              | { area?: string; zScore?: number | null }
                               | undefined;
                             if (!point) return String(label);
-                            return `${label} · ${point.area || ''}`;
+                            const zText =
+                              point.zScore !== null &&
+                              point.zScore !== undefined
+                                ? ` · z=${point.zScore}`
+                                : '';
+                            return `${label} · ${point.area || ''}${zText}`;
                           }}
-                          formatter={(value, name) => [
-                            `${formatNumber(Number(value ?? 0))} ${meta.unit}`,
-                            String(name ?? ''),
-                          ]}
+                          formatter={(value, name) => {
+                            if (Array.isArray(value)) {
+                              return [
+                                `${formatNumber(Number(value[0]))} – ${formatNumber(Number(value[1]))} ${meta.unit}`,
+                                String(name ?? ''),
+                              ];
+                            }
+                            return [
+                              `${formatNumber(Number(value ?? 0))} ${meta.unit}`,
+                              String(name ?? ''),
+                            ];
+                          }}
                         />
                         <Legend
                           wrapperStyle={{ fontSize: '12px', paddingTop: '8px' }}
@@ -625,15 +713,38 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
                           strokeDasharray="5 5"
                           strokeWidth={1.25}
                         />
+                        {showConfidenceBand && (
+                          <Area
+                            type="monotone"
+                            dataKey="ciRange"
+                            name="95% Prediction band"
+                            fill="#FDE68A"
+                            fillOpacity={0.45}
+                            stroke="#F59E0B"
+                            strokeOpacity={0.4}
+                            strokeWidth={1}
+                            connectNulls={false}
+                          />
+                        )}
                         <Line
                           type="linear"
                           dataKey="fitted"
-                          name="Regression line"
+                          name="OLS regression"
                           stroke="#64748B"
                           strokeDasharray="4 4"
                           strokeWidth={1.5}
                           dot={false}
                         />
+                        {showEma && (
+                          <Line
+                            type="monotone"
+                            dataKey="ema"
+                            name="EMA (α=0.4)"
+                            stroke="#0D9488"
+                            strokeWidth={1.75}
+                            dot={false}
+                          />
+                        )}
                         <Line
                           type="monotone"
                           dataKey="actual"
@@ -644,15 +755,130 @@ export function PredictionsView({ readings }: PredictionsViewProps) {
                         />
                         <Scatter
                           dataKey="predicted"
-                          name="Next estimate"
+                          name="Forecast steps"
                           fill="#D97706"
                         />
                       </ComposedChart>
                     </ResponsiveContainer>
                   </div>
+
+                  {/* Statistical diagnostics strip */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-100 text-xs font-mono tabular-nums">
+                    <div>
+                      <span className="text-slate-500 block font-sans">
+                        Mean / Median
+                      </span>
+                      <span className="text-slate-900 font-medium">
+                        {formatNumber(forecast.stats.mean)} /{' '}
+                        {formatNumber(forecast.stats.median)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block font-sans">
+                        Std dev / CV
+                      </span>
+                      <span className="text-slate-900 font-medium">
+                        {formatNumber(forecast.stats.stdDev)} ({forecast.stats.cv}
+                        %)
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block font-sans">
+                        Min – Max
+                      </span>
+                      <span className="text-slate-900 font-medium">
+                        {formatNumber(forecast.stats.min)} –{' '}
+                        {formatNumber(forecast.stats.max)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block font-sans">
+                        Latest Z-score
+                      </span>
+                      <span
+                        className={`font-medium ${
+                          Math.abs(forecast.latestZScore) >= 1.5
+                            ? 'text-amber-700'
+                            : 'text-slate-900'
+                        }`}
+                      >
+                        {forecast.latestZScore >= 0
+                          ? `+${forecast.latestZScore}`
+                          : forecast.latestZScore}
+                        &sigma;
+                      </span>
+                    </div>
+                  </div>
                 </div>
               );
             })}
+          </div>
+        )}
+      </section>
+
+      {/* Cross-Category Pearson Correlation Matrix */}
+      <section aria-labelledby="correlation-heading" className="space-y-3">
+        <div>
+          <h2
+            id="correlation-heading"
+            className="text-lg font-semibold text-slate-900"
+          >
+            Cross-category correlation (Pearson r)
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Measures linear co-variation across categories sharing at least 3
+            monitored area names
+          </p>
+        </div>
+
+        {correlations.length === 0 ? (
+          <div className="bg-white border border-slate-200 rounded-lg px-6 py-6 text-xs text-slate-500">
+            Log readings across at least 3 matching area names in two different
+            categories (for example, Traffic and Air Pollution in the same three
+            zones) to compute Pearson correlation coefficients.
+          </div>
+        ) : (
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                    <th className="py-3 px-4">Category pair</th>
+                    <th className="py-3 px-4 text-right">Shared areas</th>
+                    <th className="py-3 px-4 text-right">Pearson r</th>
+                    <th className="py-3 px-4">Relationship</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {correlations.map((row) => (
+                    <tr
+                      key={`${row.categoryA}_${row.categoryB}`}
+                      className="hover:bg-slate-50/80"
+                    >
+                      <td className="py-2.5 px-4 font-medium text-slate-900">
+                        {CATEGORIES[row.categoryA].shortLabel} &harr;{' '}
+                        {CATEGORIES[row.categoryB].shortLabel}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                        {row.sharedAreas}
+                      </td>
+                      <td
+                        className={`py-2.5 px-4 text-right font-mono font-semibold tabular-nums ${
+                          Math.abs(row.pearsonR) >= 0.7
+                            ? 'text-[#0F4C81]'
+                            : 'text-slate-800'
+                        }`}
+                      >
+                        {row.pearsonR >= 0 ? `+${row.pearsonR}` : row.pearsonR}
+                      </td>
+                      <td className="py-2.5 px-4 text-xs text-slate-600">
+                        {row.strength}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </section>

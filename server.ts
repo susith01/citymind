@@ -709,6 +709,175 @@ async function startServer() {
     }
   });
 
+  app.patch('/api/readings/:id', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Invalid reading ID.' });
+        return;
+      }
+
+      const rawCategory = String(req.body?.category ?? '').trim().toLowerCase();
+      const area = String(req.body?.area ?? '').trim();
+      const value = Number(req.body?.value);
+      const notes = String(req.body?.notes ?? '').trim();
+      const hasLatInput = req.body?.latitude !== undefined;
+      const hasLngInput = req.body?.longitude !== undefined;
+      const latitude = parseOptionalCoord(req.body?.latitude, -90, 90);
+      const longitude = parseOptionalCoord(req.body?.longitude, -180, 180);
+
+      if (!isCategoryKey(rawCategory)) {
+        res.status(400).json({ error: 'Invalid monitoring category.' });
+        return;
+      }
+      if (!area) {
+        res.status(400).json({ error: 'Please enter an area or location.' });
+        return;
+      }
+      if (!Number.isFinite(value) || value < 0) {
+        res.status(400).json({ error: 'Measured value must be a number >= 0.' });
+        return;
+      }
+
+      const unit = CATEGORIES[rawCategory].unit;
+      const baseUpdate: Record<string, unknown> = {
+        category: rawCategory,
+        area,
+        value,
+        unit,
+        notes,
+      };
+
+      if (hasLatInput || hasLngInput) {
+        if (latitude !== null && longitude !== null) {
+          baseUpdate.latitude = latitude;
+          baseUpdate.longitude = longitude;
+        } else if (
+          (req.body?.latitude === null || req.body?.latitude === '') &&
+          (req.body?.longitude === null || req.body?.longitude === '')
+        ) {
+          baseUpdate.latitude = null;
+          baseUpdate.longitude = null;
+        }
+      }
+
+      if (USE_SUPABASE) {
+        let updated: CityReading[];
+        try {
+          updated = await supabaseRequest<CityReading[]>('city_readings', {
+            method: 'PATCH',
+            query: `id=eq.${id}`,
+            body: baseUpdate,
+          });
+        } catch (err) {
+          if (err instanceof Error && err.message.includes('PGRST204')) {
+            const { latitude: _lat, longitude: _lng, ...withoutCoords } = baseUpdate;
+            updated = await supabaseRequest<CityReading[]>('city_readings', {
+              method: 'PATCH',
+              query: `id=eq.${id}`,
+              body: withoutCoords,
+            });
+          } else {
+            throw err;
+          }
+        }
+
+        const saved = updated[0];
+        if (!saved) {
+          res.status(404).json({ error: 'Reading not found.' });
+          return;
+        }
+
+        const alertCandidate = checkReading(saved);
+        let createdAlert: CityAlert | null = null;
+        if (alertCandidate) {
+          const insertedAlerts = await supabaseRequest<CityAlert[]>('city_alerts', {
+            method: 'POST',
+            body: alertCandidate,
+          });
+          createdAlert = insertedAlerts[0] || null;
+        }
+        res.json({ reading: saved, alert: createdAlert });
+        return;
+      }
+
+      const store = readLocalStore();
+      const target = store.readings.find((r) => r.id === id);
+      if (!target) {
+        res.status(404).json({ error: 'Reading not found.' });
+        return;
+      }
+      target.category = rawCategory;
+      target.area = area;
+      target.value = value;
+      target.unit = unit;
+      target.notes = notes;
+      if (hasLatInput || hasLngInput) {
+        if (latitude !== null && longitude !== null) {
+          target.latitude = latitude;
+          target.longitude = longitude;
+        } else if (
+          (req.body?.latitude === null || req.body?.latitude === '') &&
+          (req.body?.longitude === null || req.body?.longitude === '')
+        ) {
+          target.latitude = null;
+          target.longitude = null;
+        }
+      }
+
+      const alertCandidate = checkReading(target);
+      let createdAlert: CityAlert | null = null;
+      if (alertCandidate) {
+        createdAlert = {
+          id: store.nextAlertId++,
+          ...alertCandidate,
+          created_at: new Date().toISOString(),
+        };
+        store.alerts.push(createdAlert);
+      }
+
+      writeLocalStore(store);
+      res.json({ reading: target, alert: createdAlert });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to update reading.',
+      });
+    }
+  });
+
+  app.post('/api/readings/bulk-delete', async (req, res) => {
+    try {
+      const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+      const ids = Array.from(
+        new Set(rawIds.map((v: unknown) => Number(v)).filter((n: number) => Number.isInteger(n)))
+      );
+      if (ids.length === 0) {
+        res.status(400).json({ error: 'No valid reading IDs provided.' });
+        return;
+      }
+
+      if (USE_SUPABASE) {
+        await supabaseRequest('city_readings', {
+          method: 'DELETE',
+          query: `id=in.(${ids.join(',')})`,
+        });
+        res.json({ deletedIds: ids });
+        return;
+      }
+
+      const idSet = new Set(ids);
+      const store = readLocalStore();
+      store.readings = store.readings.filter((r) => !idSet.has(r.id));
+      writeLocalStore(store);
+      res.json({ deletedIds: ids });
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error ? error.message : 'Failed to delete readings.',
+      });
+    }
+  });
+
   app.post('/api/readings/random', async (req, res) => {
     try {
       const requested = Number(req.body?.count);
@@ -820,6 +989,38 @@ async function startServer() {
     } catch (error) {
       res.status(500).json({
         error: error instanceof Error ? error.message : 'Failed to delete reading.',
+      });
+    }
+  });
+
+  app.patch('/api/alerts/resolve-all', async (_req, res) => {
+    try {
+      if (USE_SUPABASE) {
+        const updated = await supabaseRequest<CityAlert[]>('city_alerts', {
+          method: 'PATCH',
+          query: 'status=eq.Open',
+          body: { status: 'Resolved' },
+        });
+        res.json({ resolvedCount: updated.length });
+        return;
+      }
+
+      const store = readLocalStore();
+      let resolvedCount = 0;
+      for (const alert of store.alerts) {
+        if (alert.status === 'Open') {
+          alert.status = 'Resolved';
+          resolvedCount++;
+        }
+      }
+      writeLocalStore(store);
+      res.json({ resolvedCount });
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Failed to resolve open alerts.',
       });
     }
   });

@@ -13,7 +13,9 @@ import {
   Crosshair,
   LocateFixed,
   MapPin,
+  Maximize2,
   Plus,
+  Search,
   X,
 } from 'lucide-react';
 import {
@@ -25,6 +27,7 @@ import {
   type CityAlert,
   type CityReading,
 } from '../types/citymind';
+import { haversineDistanceKm } from '../lib/analytics';
 
 type MapLayerType = 'hybrid' | 'satellite' | 'terrain' | 'roadmap';
 
@@ -177,8 +180,10 @@ function ZoneMarker({
 
 function CameraController({
   target,
+  fitRequest,
 }: {
   target: { lat: number; lng: number; zoom?: number; seq: number } | null;
+  fitRequest: { points: { lat: number; lng: number }[]; seq: number } | null;
 }) {
   const map = useMap();
 
@@ -189,6 +194,26 @@ function CameraController({
       map.setZoom(target.zoom);
     }
   }, [map, target]);
+
+  useEffect(() => {
+    if (!map || !fitRequest || fitRequest.points.length === 0) return;
+    if (fitRequest.points.length === 1) {
+      map.panTo(fitRequest.points[0]);
+      map.setZoom(14);
+      return;
+    }
+    const lats = fitRequest.points.map((p) => p.lat);
+    const lngs = fitRequest.points.map((p) => p.lng);
+    const minLat = Math.min(...lats);
+    const maxLat = Math.max(...lats);
+    const minLng = Math.min(...lngs);
+    const maxLng = Math.max(...lngs);
+    map.panTo({ lat: (minLat + maxLat) / 2, lng: (minLng + maxLng) / 2 });
+    const span = Math.max(maxLat - minLat, maxLng - minLng);
+    const zoom =
+      span > 1 ? 8 : span > 0.2 ? 11 : span > 0.05 ? 12 : span > 0.01 ? 13 : 14;
+    map.setZoom(zoom);
+  }, [map, fitRequest]);
 
   return null;
 }
@@ -205,6 +230,7 @@ export function SatelliteMapView({
     'All'
   );
   const [alertsOnly, setAlertsOnly] = useState(false);
+  const [zoneSearch, setZoneSearch] = useState('');
   const [selectedMarkerKey, setSelectedMarkerKey] = useState<string | null>(
     null
   );
@@ -212,6 +238,10 @@ export function SatelliteMapView({
     lat: number;
     lng: number;
     zoom?: number;
+    seq: number;
+  } | null>(null);
+  const [fitRequest, setFitRequest] = useState<{
+    points: { lat: number; lng: number }[];
     seq: number;
   } | null>(null);
 
@@ -286,6 +316,7 @@ export function SatelliteMapView({
       }
     }
 
+    const q = zoneSearch.trim().toLowerCase();
     const list = Object.values(grouped).filter((item) => {
       if (categoryFilter !== 'All' && item.reading.category !== categoryFilter) {
         return false;
@@ -293,11 +324,44 @@ export function SatelliteMapView({
       if (alertsOnly && item.status !== 'high' && item.openAlertsCount === 0) {
         return false;
       }
+      if (
+        q &&
+        !item.reading.area.toLowerCase().includes(q) &&
+        !CATEGORIES[item.reading.category].label.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
       return true;
     });
 
     return { markers: list, unmappedReadings: unmapped };
-  }, [readings, alerts, categoryFilter, alertsOnly]);
+  }, [readings, alerts, categoryFilter, alertsOnly, zoneSearch]);
+
+  const activeAnchor = useMemo(() => {
+    if (pickedCoords) return { lat: pickedCoords.lat, lng: pickedCoords.lng, label: 'Selected pin' };
+    if (selectedMarkerKey) {
+      const m = markers.find((item) => item.key === selectedMarkerKey);
+      if (m) return { lat: m.lat, lng: m.lng, label: m.reading.area, key: m.key };
+    }
+    return null;
+  }, [pickedCoords, selectedMarkerKey, markers]);
+
+  const nearestZones = useMemo(() => {
+    if (!activeAnchor) return [];
+    return markers
+      .filter((m) => m.key !== activeAnchor.key)
+      .map((m) => ({
+        item: m,
+        distanceKm: haversineDistanceKm(
+          activeAnchor.lat,
+          activeAnchor.lng,
+          m.lat,
+          m.lng
+        ),
+      }))
+      .sort((a, b) => a.distanceKm - b.distanceKm)
+      .slice(0, 4);
+  }, [activeAnchor, markers]);
 
   const handleMapClick = async (event: MapMouseEvent) => {
     const latLng = event.detail.latLng;
@@ -470,6 +534,21 @@ export function SatelliteMapView({
 
             <button
               type="button"
+              disabled={markers.length === 0}
+              onClick={() =>
+                setFitRequest({
+                  points: markers.map((m) => ({ lat: m.lat, lng: m.lng })),
+                  seq: Date.now(),
+                })
+              }
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+              Fit all pins
+            </button>
+
+            <button
+              type="button"
               disabled={locating}
               onClick={handleCenterOnUser}
               className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
@@ -630,7 +709,10 @@ export function SatelliteMapView({
                     'gmp_mcp_codeassist_v1_aistudio',
                   ]}
                 >
-                  <CameraController target={cameraTarget} />
+                  <CameraController
+                    target={cameraTarget}
+                    fitRequest={fitRequest}
+                  />
 
                   {markers.map((item) => (
                     <ZoneMarker
@@ -791,13 +873,36 @@ export function SatelliteMapView({
             </div>
           ) : (
             <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-4 py-3.5 border-b border-slate-200 flex items-baseline justify-between gap-2">
-                <h3 className="text-sm font-semibold text-slate-900">
-                  Mapped zones
-                </h3>
-                <span className="text-xs font-mono text-slate-500 tabular-nums">
-                  {markers.length} active
-                </span>
+              <div className="px-4 py-3.5 border-b border-slate-200 space-y-2.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Mapped zones
+                  </h3>
+                  <span className="text-xs font-mono text-slate-500 tabular-nums">
+                    {markers.length} active
+                  </span>
+                </div>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={zoneSearch}
+                    onChange={(e) => setZoneSearch(e.target.value)}
+                    placeholder="Filter zones..."
+                    aria-label="Filter mapped zones"
+                    className="h-8 pl-8 pr-7 w-full text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0F4C81]/25 focus:border-[#0F4C81]"
+                  />
+                  {zoneSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setZoneSearch('')}
+                      aria-label="Clear zone filter"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
               </div>
 
               {markers.length === 0 ? (
@@ -808,7 +913,7 @@ export function SatelliteMapView({
                   <p>Click on the satellite map to log a geotagged reading.</p>
                 </div>
               ) : (
-                <ul className="divide-y divide-slate-100 max-h-[490px] overflow-y-auto">
+                <ul className="divide-y divide-slate-100 max-h-[380px] overflow-y-auto">
                   {markers.map((item) => {
                     const meta = CATEGORIES[item.reading.category];
                     const colors = getStatusColors(item.status);
@@ -851,6 +956,38 @@ export function SatelliteMapView({
                   })}
                 </ul>
               )}
+            </div>
+          )}
+
+          {/* Spatial proximity (Haversine km) when inspecting a pin or zone */}
+          {activeAnchor && nearestZones.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 flex items-baseline justify-between gap-2">
+                <h3 className="text-xs font-semibold text-slate-900">
+                  Nearest zones to {activeAnchor.label}
+                </h3>
+                <span className="text-[11px] font-mono text-slate-500">
+                  Haversine km
+                </span>
+              </div>
+              <ul className="divide-y divide-slate-100">
+                {nearestZones.map(({ item, distanceKm }) => (
+                  <li key={item.key}>
+                    <button
+                      type="button"
+                      onClick={() => handleFocusMarker(item)}
+                      className="w-full text-left px-4 py-2.5 flex items-center justify-between gap-2 text-xs hover:bg-slate-50 transition-colors"
+                    >
+                      <span className="text-slate-800 font-medium truncate">
+                        {item.reading.area} · {CATEGORIES[item.reading.category].shortLabel}
+                      </span>
+                      <span className="font-mono text-[#0F4C81] tabular-nums whitespace-nowrap shrink-0">
+                        {distanceKm.toFixed(2)} km
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
 

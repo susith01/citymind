@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Menu, Plus, RefreshCw } from 'lucide-react';
 import {
+  bulkDeleteReadings,
   bulkImportReadings,
   createReading,
   deleteReading,
@@ -9,7 +10,9 @@ import {
   generateRandomReadings,
   resetAllData,
   resolveAlert,
+  resolveAllAlerts,
   seedSampleDataset,
+  updateReading,
   updateReadingLocation,
 } from './lib/api';
 import type {
@@ -51,6 +54,8 @@ export default function App() {
     null
   );
   const [mutatingDataset, setMutatingDataset] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [mapsApiKey, setMapsApiKey] = useState<string>(
     (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim()
   );
@@ -66,6 +71,7 @@ export default function App() {
       setReadings(data.readings);
       setAlerts(data.alerts);
       setStorageMode(data.storageMode);
+      setLastSyncedAt(new Date().toISOString());
       if (mapsCfg.apiKey && !import.meta.env.VITE_GOOGLE_MAPS_API_KEY) {
         setMapsApiKey(mapsCfg.apiKey);
       }
@@ -79,6 +85,15 @@ export default function App() {
       setLoading(false);
     }
   }, []);
+
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await loadState();
+    } finally {
+      setRefreshing(false);
+    }
+  }, [loadState]);
 
   useEffect(() => {
     loadState();
@@ -108,6 +123,27 @@ export default function App() {
     return result;
   };
 
+  const handleUpdateReading = async (
+    id: number,
+    input: {
+      category: CategoryKey;
+      area: string;
+      value: number;
+      notes: string;
+      latitude?: number | null;
+      longitude?: number | null;
+    }
+  ) => {
+    const result = await updateReading(id, input);
+    setReadings((prev) =>
+      prev.map((r) => (r.id === id ? result.reading : r))
+    );
+    if (result.alert) {
+      setAlerts((prev) => [result.alert!, ...prev]);
+    }
+    return result;
+  };
+
   const handleUpdateReadingLocation = async (
     id: number,
     coords: { latitude: number; longitude: number }
@@ -126,6 +162,12 @@ export default function App() {
     }
   };
 
+  const handleBulkDeleteReadings = async (ids: number[]) => {
+    await bulkDeleteReadings(ids);
+    const idSet = new Set(ids);
+    setReadings((prev) => prev.filter((r) => !idSet.has(r.id)));
+  };
+
   const handleResolveAlert = async (id: number) => {
     setResolvingAlertId(id);
     try {
@@ -136,6 +178,14 @@ export default function App() {
     } finally {
       setResolvingAlertId(null);
     }
+  };
+
+  const handleResolveAllAlerts = async () => {
+    const { resolvedCount } = await resolveAllAlerts();
+    setAlerts((prev) =>
+      prev.map((a) => (a.status === 'Open' ? { ...a, status: 'Resolved' } : a))
+    );
+    return resolvedCount;
   };
 
   const handleBulkImport = async (
@@ -355,6 +405,9 @@ create table if not exists public.city_alerts (
                   onNavigate={setActiveSection}
                   onResolveAlert={handleResolveAlert}
                   resolvingAlertId={resolvingAlertId}
+                  onRefresh={handleRefresh}
+                  refreshing={refreshing}
+                  lastSyncedAt={lastSyncedAt}
                 />
               )}
 
@@ -376,6 +429,8 @@ create table if not exists public.city_alerts (
                 <AllReadingsView
                   readings={readings}
                   onDeleteReading={handleDeleteReading}
+                  onBulkDeleteReadings={handleBulkDeleteReadings}
+                  onUpdateReading={handleUpdateReading}
                   deletingId={deletingReadingId}
                   onNavigate={setActiveSection}
                   onGenerateRandom={handleGenerateRandom}
@@ -387,6 +442,7 @@ create table if not exists public.city_alerts (
                 <AlertsView
                   alerts={alerts}
                   onResolveAlert={handleResolveAlert}
+                  onResolveAllAlerts={handleResolveAllAlerts}
                   resolvingAlertId={resolvingAlertId}
                 />
               )}

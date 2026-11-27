@@ -43,6 +43,25 @@ export async function createReading(input: {
   return parseJson<{ reading: CityReading; alert: CityAlert | null }>(res);
 }
 
+export async function updateReading(
+  id: number,
+  input: {
+    category: CategoryKey;
+    area: string;
+    value: number;
+    notes: string;
+    latitude?: number | null;
+    longitude?: number | null;
+  }
+): Promise<{ reading: CityReading; alert: CityAlert | null }> {
+  const res = await fetch(`/api/readings/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  return parseJson<{ reading: CityReading; alert: CityAlert | null }>(res);
+}
+
 export async function updateReadingLocation(
   id: number,
   coords: { latitude: number; longitude: number }
@@ -86,11 +105,29 @@ export async function deleteReading(id: number): Promise<{ deletedId: number }> 
   return parseJson<{ deletedId: number }>(res);
 }
 
+export async function bulkDeleteReadings(
+  ids: number[]
+): Promise<{ deletedIds: number[] }> {
+  const res = await fetch('/api/readings/bulk-delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids }),
+  });
+  return parseJson<{ deletedIds: number[] }>(res);
+}
+
 export async function resolveAlert(id: number): Promise<{ alert: CityAlert }> {
   const res = await fetch(`/api/alerts/${id}/resolve`, {
     method: 'PATCH',
   });
   return parseJson<{ alert: CityAlert }>(res);
+}
+
+export async function resolveAllAlerts(): Promise<{ resolvedCount: number }> {
+  const res = await fetch('/api/alerts/resolve-all', {
+    method: 'PATCH',
+  });
+  return parseJson<{ resolvedCount: number }>(res);
 }
 
 export async function generateRandomReadings(
